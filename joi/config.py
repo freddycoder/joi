@@ -42,6 +42,9 @@ if JOI_TTS not in ("edge", "assemblyai"):
 JOI_VOIX_ASSEMBLYAI = os.getenv("JOI_VOIX_ASSEMBLYAI", "aai-donatien").strip()
 # Langue parlée par la voix AssemblyAI (nom anglais complet : french, english…).
 JOI_LANGUE_ASSEMBLYAI = os.getenv("JOI_LANGUE_ASSEMBLYAI", "french").strip().lower()
+# Modèle de la voix AssemblyAI (assemblyai-tts-1, assemblyai-tts-1-1…). Vide : rien n'est envoyé, c'est
+# AssemblyAI qui choisit. Pas de liste fermée : un nouveau modèle doit pouvoir s'essayer sans toucher au code.
+JOI_MODELE_TTS = os.getenv("JOI_MODELE_TTS", "").strip().lower()
 JOI_MODELE = os.getenv("JOI_MODELE", "").strip() or None
 JOI_PORT = int(os.getenv("JOI_PORT", "8049"))
 # Mode écoute : durée des segments audio enregistrés (en minutes).

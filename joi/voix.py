@@ -3,6 +3,10 @@ ou, au choix, avec une voix d'AssemblyAI (par exemple une voix créée pour Joi 
 
 Comme dans la toute première version de Joi, les phrases courtes déjà prononcées sont
 gardées en cache sur le disque pour ne pas les régénérer.
+
+Le modèle d'AssemblyAI se choisit avec JOI_MODELE_TTS. Vide, c'est AssemblyAI qui décide, et son choix
+peut changer d'un jour à l'autre : on lit donc dans sa réponse (en-tête X-TTS-Model) celui qui a
+vraiment parlé, pour le montrer dans le monitoring.
 """
 
 import hashlib
@@ -41,7 +45,10 @@ def nettoyer(texte: str) -> str:
 def _signature() -> str:
     """Ce qui distingue une voix d'une autre, pour ne pas mélanger leurs caches."""
     if config.JOI_TTS == "assemblyai":
-        return f"assemblyai|{config.JOI_VOIX_ASSEMBLYAI}|{config.JOI_LANGUE_ASSEMBLYAI}"
+        signature = f"assemblyai|{config.JOI_VOIX_ASSEMBLYAI}|{config.JOI_LANGUE_ASSEMBLYAI}"
+        # Deux modèles n'ont pas le même timbre : chacun son cache. Sans modèle réglé, la signature
+        # reste celle d'avant ce réglage, pour ne pas jeter le cache de qui ne règle rien.
+        return f"{signature}|{config.JOI_MODELE_TTS}" if config.JOI_MODELE_TTS else signature
     return f"{config.JOI_VOIX}|{config.JOI_DEBIT}"
 
 
@@ -54,7 +61,9 @@ async def _edge(texte: str) -> bytes:
     return bytes(audio)
 
 
-async def _assemblyai(texte: str) -> bytes:
+async def _assemblyai(texte: str, modele: str = "") -> tuple[bytes, str]:
+    """L'audio de la phrase, et le modèle qui l'a dite d'après AssemblyAI (« » s'il ne le dit pas).
+    modele vide : on n'envoie pas de model_id, AssemblyAI prend son modèle par défaut."""
     global _client
     if _client is None:
         # Un seul client : la connexion reste ouverte d'une phrase à l'autre.
@@ -70,10 +79,12 @@ async def _assemblyai(texte: str) -> bytes:
     }
     if config.JOI_LANGUE_ASSEMBLYAI:
         corps["language"] = config.JOI_LANGUE_ASSEMBLYAI
+    if modele:
+        corps["model_id"] = modele
     reponse = await _client.post(URL_TTS_ASSEMBLYAI, json=corps)
     if reponse.status_code != 200:
         raise RuntimeError(f"AssemblyAI TTS {reponse.status_code} : {reponse.text[:300]}")
-    return reponse.content
+    return reponse.content, reponse.headers.get("X-TTS-Model", "") or modele
 
 
 async def synthetiser(texte: str, infos: dict | None = None) -> bytes:
@@ -102,17 +113,20 @@ async def synthetiser(texte: str, infos: dict | None = None) -> bytes:
 async def _synthetiser(texte: str, fichier, debut: float) -> bytes:
     if config.JOI_TTS == "assemblyai":
         try:
-            audio = await _assemblyai(texte)
+            audio, modele = await _assemblyai(texte, config.JOI_MODELE_TTS)
         except Exception as e:
             # Mieux vaut une autre voix que le silence : on se rabat sur edge-tts, sans mettre en cache.
             log.warning("Voix AssemblyAI indisponible, repli sur edge-tts : %s", e)
             monitoring.voix["replis"] += 1
+            monitoring.voix["modele"] = None  # ce n'est plus un modèle d'AssemblyAI qui parle
             audio = await _edge(texte)
             _mesurer(debut, "edge (repli)")
             return audio
+        monitoring.voix["modele"] = modele or None
+        _mesurer(debut, f"assemblyai ({modele})" if modele else "assemblyai")
     else:
         audio = await _edge(texte)
-    _mesurer(debut, config.JOI_TTS)
+        _mesurer(debut, config.JOI_TTS)
 
     if len(texte) <= LONGUEUR_MAX_CACHE and audio:
         fichier.write_bytes(audio)
