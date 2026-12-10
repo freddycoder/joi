@@ -831,6 +831,8 @@ async function rafraichirMonitoring() {
     ["Dernière synthèse", v.derniere_ms != null ? `${v.derniere_ms} ms` : "—"],
     ["Synthèses", `${v.syntheses} · cache ${v.cache}`],
     ["Replis edge-tts", String(v.replis), v.replis ? "attention" : ""],
+    ...(v.dernier_refus
+      ? [["Dernier refus", v.dernier_refus, v.moteur?.includes("repli") ? "attention" : ""]] : []),
     ["Cache", `${v.cache_fichiers} phrases · ${octets(v.cache_octets)}`],
   ]);
 

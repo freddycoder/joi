@@ -33,7 +33,7 @@ Mode écoute :  micro ──► enregistreur.py (MP3 local) ──► transcript
 | `joi/oreilles.py` | Transcription en temps réel avec l'API Streaming v3 d'AssemblyAI |
 | `joi/cerveau.py` | Conversation avec Copilot, réponse diffusée et découpée en phrases |
 | `joi/personnalite.md` | La personnalité de Joi (prompt système) : modifie-la librement |
-| `joi/voix.py` | Synthèse vocale (edge-tts ou une voix AssemblyAI), avec cache des phrases déjà prononcées |
+| `joi/voix.py` | Synthèse vocale (edge-tts ou une voix AssemblyAI, modèle au choix), avec cache des phrases déjà prononcées |
 | `joi/journal.py` | Journal brut des conversations et des écoutes, mot pour mot, un fichier par jour |
 | `joi/memoire.py` | Mémoire à long terme : contexte au réveil, outil `se_souvenir`, consolidation |
 | `joi/bibliothecaire.md` | Consignes de la passe qui range les souvenirs |
@@ -61,6 +61,19 @@ nombre de tours de la conversation. Pour régler la fin de tour : `JOI_FIN_TOUR_
 `JOI_FIN_TOUR_SILENCE_MIN_MS` / `_MAX_MS` dans `.env` (vides : les valeurs d'AssemblyAI). Pour comparer
 les modèles Copilot, sans micro : `.venv\Scripts\python -m joi.banc MODELE1 MODELE2` (chaque phrase
 consomme une requête Copilot ; `--lister`, `--phrases N`). Il ne change pas `JOI_MODELE`.
+
+**Voix.** `JOI_TTS` choisit le moteur : `edge` (edge-tts, gratuit, voix `JOI_VOIX`) ou `assemblyai`
+(voix `JOI_VOIX_ASSEMBLYAI`, langue `JOI_LANGUE_ASSEMBLYAI`). Avec AssemblyAI, `JOI_MODELE_TTS` nomme le
+modèle (`assemblyai-tts-1`, `assemblyai-tts-1-1`) ; vide, AssemblyAI prend son modèle par défaut, qui
+peut changer. Le monitoring (« Dernier moteur ») montre le modèle qui a dit la dernière phrase synthétisée.
+Si AssemblyAI est en panne, Joi parle avec edge-tts le temps que ça revienne. S'il refuse le réglage
+(modèle inconnu, voix pas prête sur ce modèle, clé refusée), elle fait de même, le dit une fois en clair
+au journal technique, et le monitoring garde ce « Dernier refus » avec sa date.
+Pour choisir un modèle à l'oreille : `.venv\Scripts\python -m joi.voix comparer assemblyai-tts-1 assemblyai-tts-1-1`
+fait dire une dizaine de phrases (heures, montants, adresses) à chacun, avec ta voix, dans
+`donnees/essais-voix/<modèle>/` (à peu près un cent américain par modèle ; `--phrase "…"` pour en ajouter). Il ne change
+ni `JOI_MODELE_TTS` ni le cache.
+Les phrases courtes sont gardées en cache dans `donnees/voix/`, séparément pour chaque modèle nommé.
 
 On peut interrompre Joi en lui parlant par-dessus : elle se tait et écoute.
 On peut aussi lui écrire au clavier (champ en bas de l'écran).
@@ -305,6 +318,8 @@ donnees/
 ├── enregistrements/           mode écoute : audio en attente, transcriptions brutes, voix reconnues
 ├── empreintes/                ton empreinte vocale, et celles du jour (anonymes, effacées le soir)
 ├── logs/                      journal technique de Joi
+├── voix/                      cache des phrases courtes déjà prononcées
+├── essais-voix/               les essais de `python -m joi.voix comparer` (à effacer quand tu as choisi)
 ├── compte/                    compte de Joi (optionnel) : jetons chiffrés, brouillons, dernier courriel vu
 ├── echeances-dites.json       les échéances dont elle a déjà eu la consigne de parler aujourd'hui
 └── memoire/                   ses souvenirs en Markdown, organisés librement par Joi

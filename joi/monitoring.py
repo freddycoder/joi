@@ -14,7 +14,10 @@ from . import config, empreintes
 DEMARRAGE = time.time()
 
 # Compteurs mis à jour par les autres modules.
-voix = {"syntheses": 0, "cache": 0, "replis": 0, "derniere_ms": None, "moteur": None}
+# « modele » : le modèle d'AssemblyAI qui a dit la dernière phrase synthétisée (d'après sa réponse).
+# « dernier_refus » : le dernier refus d'AssemblyAI (modèle ou voix refusés), tel que voix.py l'a noté.
+voix = {"syntheses": 0, "cache": 0, "replis": 0, "derniere_ms": None, "moteur": None, "modele": None,
+        "dernier_refus": None}
 transcription = {"secondes": 0.0, "cout": 0.0, "segments": 0, "derniere": None}
 
 # Les derniers messages du journal technique de Joi (logs « joi.* »), pour le panneau.
@@ -65,6 +68,7 @@ def parametres() -> list[dict]:
         voix_ = [
             ("Moteur", "AssemblyAI"),
             ("Voix", config.JOI_VOIX_ASSEMBLYAI),
+            ("Modèle", config.JOI_MODELE_TTS or "défaut d'AssemblyAI"),
             ("Langue", config.JOI_LANGUE_ASSEMBLYAI or "celle de la voix"),
             ("Repli", f"edge-tts · {config.JOI_VOIX}"),
         ]
