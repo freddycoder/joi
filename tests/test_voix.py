@@ -25,11 +25,17 @@ class FauxClient:
     def __init__(self, reponse=None):
         self.corps: list[dict] = []
         self.reponse = reponse
+        self.refuses: set[str] = set()  # les modèles qui refusent la voix
+        self.panne: Exception | None = None  # levée à la place de la réponse
 
     async def post(self, url, json):
         self.corps.append(json)
+        if self.panne is not None:
+            raise self.panne
         if self.reponse is not None:
             return self.reponse
+        if json.get("model_id") in self.refuses:
+            return refus()
         # Comme AssemblyAI : l'en-tête X-TTS-Model nomme le modèle demandé, sinon celui par défaut.
         modele = json.get("model_id", "assemblyai-tts-1-1")
         return FausseReponse(content=f"mp3 de {modele}".encode(), headers={"X-TTS-Model": modele})
@@ -208,3 +214,92 @@ def test_nettoyer(texte, attendu):
 @pytest.mark.parametrize("texte", ["", "   ", "😊", "**", "- …"])
 def test_rien_a_dire_ne_demande_aucune_synthese(assemblyai, texte):
     assert dire(texte) == b"" and assemblyai.corps == []
+
+
+# --- python -m joi.voix comparer : deux modèles à l'oreille ---------------------------------------
+
+def comparer(modeles, phrases=("Il est 8 h 30.", "Ça coûte **1 249,50 $**.")):
+    return asyncio.run(voix.comparer(list(modeles), list(phrases)))
+
+
+def test_comparer_ecrit_les_phrases_de_chaque_modele_sans_toucher_au_cache(assemblyai, monkeypatch):
+    monkeypatch.setattr(config, "JOI_MODELE_TTS", "assemblyai-tts-1")
+    resultats = comparer(["assemblyai-tts-1", "assemblyai-tts-1-1"])
+    essais = config.DOSSIER_DONNEES / "essais-voix"
+    for modele in ("assemblyai-tts-1", "assemblyai-tts-1-1"):
+        assert sorted(f.name for f in (essais / modele).iterdir()) == ["01.mp3", "02.mp3", "phrases.txt"]
+        assert (essais / modele / "01.mp3").read_bytes() == f"mp3 de {modele}".encode()
+    # Chaque modèle a reçu les deux phrases, nettoyées comme quand Joi parle, avec la voix du .env.
+    assert [(c["model_id"], c["text"]) for c in assemblyai.corps] == [
+        (m, t) for m in ("assemblyai-tts-1", "assemblyai-tts-1-1") for t in ("Il est 8 h 30.", "Ça coûte 1 249,50 $.")]
+    assert {c["voice_id"] for c in assemblyai.corps} == {"voix-d-essai"}
+    assert [(r["modele"], r["servi"], r["fichiers"], r["refus"]) for r in resultats] == [
+        ("assemblyai-tts-1", "assemblyai-tts-1", 2, None), ("assemblyai-tts-1-1", "assemblyai-tts-1-1", 2, None)]
+    assert all(len(r["durees_ms"]) == 2 for r in resultats) and resultats[0]["caracteres"] == 34
+    # Derrière chaque numéro : son temps et son texte, pour savoir ce qu'on écoute.
+    lignes = (essais / "assemblyai-tts-1" / "phrases.txt").read_text(encoding="utf-8").splitlines()
+    assert [(l[:2], l.endswith(t)) for l, t in zip(lignes, ("Il est 8 h 30.", "Ça coûte 1 249,50 $."))] == [
+        ("01", True), ("02", True)] and all(" ms " in l for l in lignes)
+    # Ni le cache, ni le réglage, ni les compteurs de la vraie voix ne bougent.
+    assert list(config.DOSSIER_VOIX.glob("*.mp3")) == [] and config.JOI_MODELE_TTS == "assemblyai-tts-1"
+    assert monitoring.voix["syntheses"] == 0 and monitoring.voix["moteur"] is None
+
+
+def test_comparer_dit_quel_modele_refuse_la_voix_et_continue_avec_les_autres(assemblyai):
+    assemblyai.refuses = {"assemblyai-tts-1-1"}
+    refuse, accepte = comparer(["assemblyai-tts-1-1", "assemblyai-tts-1"])
+    assert refuse["fichiers"] == 0 and "voice_not_paired" in refuse["refus"]
+    assert accepte["fichiers"] == 2 and accepte["refus"] is None
+    # Une seule demande au modèle qui refuse : inutile de payer dix refus.
+    assert [c["model_id"] for c in assemblyai.corps].count("assemblyai-tts-1-1") == 1
+    assert monitoring.voix["dernier_refus"] is None  # un essai n'est pas un refus de la vraie voix
+
+
+def test_comparer_remplace_les_essais_d_avant(assemblyai):
+    comparer(["assemblyai-tts-1"], ["Un.", "Deux.", "Trois."])
+    comparer(["assemblyai-tts-1"], ["Un seul."])
+    dossier = config.DOSSIER_DONNEES / "essais-voix" / "assemblyai-tts-1"
+    assert sorted(f.name for f in dossier.iterdir()) == ["01.mp3", "phrases.txt"]
+    assert dossier.joinpath("phrases.txt").read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_comparer_garde_les_essais_d_avant_si_le_modele_ne_repond_plus(assemblyai):
+    comparer(["assemblyai-tts-1"], ["Un.", "Deux."])
+    assemblyai.refuses = {"assemblyai-tts-1"}
+    comparer(["assemblyai-tts-1"], ["Un seul."])
+    dossier = config.DOSSIER_DONNEES / "essais-voix" / "assemblyai-tts-1"
+    assert sorted(f.name for f in dossier.iterdir()) == ["01.mp3", "02.mp3", "phrases.txt"]
+
+
+def test_la_commande_dit_aussi_une_panne_sans_message(assemblyai, monkeypatch, capsys):
+    class DelaiDepasse(Exception):  # comme httpx.ReadTimeout : str() vide
+        pass
+
+    monkeypatch.setattr(config, "ASSEMBLYAI_API_KEY", "cle-de-test")
+    assemblyai.panne = DelaiDepasse()
+    voix.main(["comparer", "assemblyai-tts-1"])
+    assert "arrêté : DelaiDepasse" in capsys.readouterr().out
+
+
+def test_la_commande_refuse_sans_cle_et_les_noms_de_modele_douteux(assemblyai, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ASSEMBLYAI_API_KEY", "")
+    with pytest.raises(SystemExit) as arret:
+        voix.main(["comparer", "assemblyai-tts-1"])
+    assert arret.value.code == 1 and "ASSEMBLYAI_API_KEY" in capsys.readouterr().out
+    monkeypatch.setattr(config, "ASSEMBLYAI_API_KEY", "cle-de-test")
+    for nom in ("AssemblyAI-TTS-1-1", "../ailleurs", ""):  # AssemblyAI veut des minuscules ; et c'est un nom de dossier
+        with pytest.raises(SystemExit) as arret:
+            voix.main(["comparer", nom])
+        assert arret.value.code == 2
+    assert assemblyai.corps == []
+
+
+def test_la_commande_compare_et_ajoute_les_phrases_demandees(assemblyai, monkeypatch, capsys):
+    monkeypatch.setattr(config, "ASSEMBLYAI_API_KEY", "cle-de-test")
+    assemblyai.refuses = {"assemblyai-tts-2"}
+    voix.main(["comparer", "assemblyai-tts-1", "assemblyai-tts-2", "--phrase", "Une phrase de plus."])
+    sortie = capsys.readouterr().out
+    assert len(assemblyai.corps) == len(voix.PHRASES_ESSAI) + 1 + 1  # tout pour l'un, un refus pour l'autre
+    assert assemblyai.corps[len(voix.PHRASES_ESSAI)]["text"] == "Une phrase de plus."
+    assert "voice_not_paired" in sortie and "essais-voix" in sortie
+    assert voix._client is None  # la connexion est fermée en partant

@@ -7,11 +7,23 @@ gardées en cache sur le disque pour ne pas les régénérer.
 Le modèle d'AssemblyAI se choisit avec JOI_MODELE_TTS. Vide, c'est AssemblyAI qui décide, et son choix
 peut changer d'un jour à l'autre : on lit donc dans sa réponse (en-tête X-TTS-Model) celui qui a
 vraiment parlé, pour le montrer dans le monitoring.
+
+Pour choisir entre deux modèles à l'oreille, sans micro ni cerveau :
+
+    python -m joi.voix comparer assemblyai-tts-1 assemblyai-tts-1-1 [--phrase "…"]
+
+Chaque modèle dit les mêmes phrases (heures, montants, adresses… : ce qu'une voix lit le plus mal) avec
+la voix et la langue du .env, dans donnees/essais-voix/<modèle>/NN.mp3, avec un phrases.txt (le temps
+et le texte de chacune). Environ 800 caractères par modèle, soit à peu près un cent américain chacun.
+Ni le cache ni JOI_MODELE_TTS ne changent : le choix reste le tien.
 """
 
+import argparse
+import asyncio
 import hashlib
 import logging
 import re
+import statistics
 import time
 from datetime import datetime
 
@@ -187,3 +199,110 @@ def _mesurer(debut: float, moteur: str) -> None:
     monitoring.voix["syntheses"] += 1
     monitoring.voix["derniere_ms"] = round((time.perf_counter() - debut) * 1000)
     monitoring.voix["moteur"] = moteur
+
+
+# ---------- python -m joi.voix comparer ----------
+
+# Ce qu'une voix lit le plus mal (heures, dates, montants, numéros, adresses, sigles), une phrase
+# longue pour le souffle, et le ton de Joi. Les noms sont inventés.
+PHRASES_ESSAI = [
+    "Ton rendez-vous est à 8 h 30, et le suivant à 14 h 05.",
+    "On est le jeudi 10 décembre 2026 ; la livraison est prévue le 1er février.",
+    "La facture est de 1 249,50 $, taxes comprises, soit 12 % de moins que l'an passé.",
+    "Tu peux rappeler Camille au 418 555-0142, poste 27.",
+    "Le courriel vient de camille.tremblay@exemple.com, avec le devis n° 3 en pièce jointe.",
+    "Il fait -5 °C dehors, et la planche fait 2,5 m sur 30 cm.",
+    "Le PDF de la SAAQ parle de la TPS, de la TVQ et d'un NIP à 4 chiffres.",
+    "Ce matin tu as parlé du plan de coupe avec Émile, puis de la teinture qui ne séchait pas assez vite, "
+    "et tu voulais qu'on y revienne avant la fin de la journée, alors je te le rappelle maintenant.",
+    "Hmm, attends… tu es sûr ? Moi, je trouve que c'est une très bonne idée !",
+    "Je suis là. Prends ton temps, on regardera ça ensemble.",
+]
+
+_NOM_MODELE = re.compile(r"[a-z0-9][a-z0-9.-]{0,47}")
+
+
+async def comparer(modeles: list[str], phrases: list[str]) -> list[dict]:
+    """Fait dire les phrases à chaque modèle, dans donnees/essais-voix/<modèle>/NN.mp3, avec un
+    phrases.txt (temps et texte de chaque numéro). Les essais d'avant d'un modèle sont remplacés dès
+    qu'il a dit une première phrase : un modèle qui refuse ne les efface pas. Sans le cache, les
+    compteurs ni le repli de la vraie voix : ici, un refus est un résultat. Au premier refus ou à la
+    première panne, on passe au modèle suivant."""
+    textes = [t for t in map(nettoyer, phrases) if re.search(r"\w", t)]
+    resultats = []
+    for modele in modeles:
+        dossier = config.DOSSIER_DONNEES / "essais-voix" / modele
+        dossier.mkdir(parents=True, exist_ok=True)
+        lignes = []
+        resultat = {"modele": modele, "servi": "", "dossier": dossier, "fichiers": 0, "durees_ms": [],
+                    "caracteres": 0, "refus": None}
+        resultats.append(resultat)
+        for numero, texte in enumerate(textes, 1):
+            debut = time.perf_counter()
+            try:
+                audio, resultat["servi"] = await _assemblyai(texte, modele)
+            except Exception as e:
+                # Un délai dépassé d'httpx n'a pas de message : son nom vaut mieux que rien.
+                resultat["refus"] = str(e) or type(e).__name__
+                break
+            duree = round((time.perf_counter() - debut) * 1000)
+            if not resultat["fichiers"]:
+                for ancien in (*dossier.glob("*.mp3"), dossier / "phrases.txt"):
+                    ancien.unlink(missing_ok=True)
+            (dossier / f"{numero:02}.mp3").write_bytes(audio)
+            lignes.append(f"{numero:02}  {duree:>5} ms  {texte}")
+            resultat["durees_ms"].append(duree)
+            resultat["fichiers"] += 1
+            resultat["caracteres"] += len(texte)
+        if lignes:
+            (dossier / "phrases.txt").write_text("\n".join(lignes) + "\n", encoding="utf-8")
+    return resultats
+
+
+async def _comparer_et_fermer(modeles: list[str], phrases: list[str]) -> list[dict]:
+    global _client
+    try:
+        return await comparer(modeles, phrases)
+    finally:
+        if _client is not None:
+            await _client.aclose()
+            _client = None
+
+
+def _nom_de_modele(nom: str) -> str:
+    # AssemblyAI veut des minuscules, et le nom sert de nom de dossier : rien d'autre ne passe.
+    if not _NOM_MODELE.fullmatch(nom):
+        raise argparse.ArgumentTypeError(f"« {nom} » n'est pas un nom de modèle (minuscules, chiffres, tirets)")
+    return nom
+
+
+def main(arguments: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m joi.voix", description="Les essais de la voix de Joi.")
+    commandes = parser.add_subparsers(dest="commande", required=True)
+    quoi = ("Fait dire les mêmes phrases à plusieurs modèles d'AssemblyAI, pour choisir à l'oreille. "
+            "Environ 800 caractères facturés par modèle (à peu près un cent américain chacun).")
+    c = commandes.add_parser("comparer", help=quoi, description=quoi)
+    c.add_argument("modeles", nargs="+", type=_nom_de_modele, help="ex. assemblyai-tts-1 assemblyai-tts-1-1")
+    c.add_argument("--phrase", action="append", default=[], help="une phrase de plus (répétable)")
+    choix = parser.parse_args(arguments)
+    logging.basicConfig(level=logging.WARNING)
+    if not config.ASSEMBLYAI_API_KEY:
+        print("ASSEMBLYAI_API_KEY manquante dans .env : rien à comparer.")
+        raise SystemExit(1)
+
+    print(f"Voix « {config.JOI_VOIX_ASSEMBLYAI} », langue {config.JOI_LANGUE_ASSEMBLYAI or 'celle de la voix'}.")
+    resultats = asyncio.run(_comparer_et_fermer(choix.modeles, PHRASES_ESSAI + choix.phrase))
+    print(f"\n{'modèle demandé':24} {'a parlé':24} {'phrases':>8} {'médiane':>9} {'caractères':>11}")
+    for r in resultats:
+        mediane = f"{statistics.median(r['durees_ms']):.0f} ms" if r["durees_ms"] else "—"
+        print(f"{r['modele']:24} {r['servi'] or '—':24} {r['fichiers']:>8} {mediane:>9} {r['caracteres']:>11}")
+        if r["refus"] is not None:
+            print(f"  arrêté : {r['refus']}")
+    print(f"\nÀ écouter dans {config.DOSSIER_DONNEES / 'essais-voix'} : un dossier par modèle, mêmes numéros, "
+          "et phrases.txt pour le temps et le texte de chacune.")
+    print("Le temps est celui d'une phrase entière, comme quand Joi parle. Pour retenir un modèle : "
+          "JOI_MODELE_TTS dans .env.")
+
+
+if __name__ == "__main__":
+    main()
