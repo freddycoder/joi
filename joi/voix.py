@@ -13,6 +13,7 @@ import hashlib
 import logging
 import re
 import time
+from datetime import datetime
 
 import edge_tts
 import httpx
@@ -32,6 +33,17 @@ MARKDOWN = re.compile(r"[*_#`>|~]+")
 PUCES = re.compile(r"(^|[\s:.;!?])[-–](?=\s)|•", re.M)
 
 _client: httpx.AsyncClient | None = None
+# Le dernier refus d'AssemblyAI déjà dit en clair au journal (voir _noter_refus), ou None.
+_refus_annonce: tuple | None = None
+
+
+class RefusVoix(RuntimeError):
+    """AssemblyAI refuse la demande telle qu'elle est faite (4xx : modèle inconnu, voix pas prête sur
+    ce modèle, clé refusée…). Réessayer ne changera rien : c'est un réglage à corriger, pas une panne."""
+
+    def __init__(self, statut: int, code: str, message: str):
+        super().__init__(f"AssemblyAI TTS {statut} {code} : {message}".replace("  ", " "))
+        self.statut, self.code, self.message = statut, code, message
 
 
 def nettoyer(texte: str) -> str:
@@ -83,8 +95,41 @@ async def _assemblyai(texte: str, modele: str = "") -> tuple[bytes, str]:
         corps["model_id"] = modele
     reponse = await _client.post(URL_TTS_ASSEMBLYAI, json=corps)
     if reponse.status_code != 200:
-        raise RuntimeError(f"AssemblyAI TTS {reponse.status_code} : {reponse.text[:300]}")
+        statut = reponse.status_code
+        # 408 et 429 sont des 4xx qui passent tout seuls (délai, débit) : des pannes, pas des refus.
+        if 400 <= statut < 500 and statut not in (408, 429):
+            raise RefusVoix(statut, *_erreur_assemblyai(reponse))
+        raise RuntimeError(f"AssemblyAI TTS {statut} : {reponse.text[:300]}")
     return reponse.content, reponse.headers.get("X-TTS-Model", "") or modele
+
+
+def _erreur_assemblyai(reponse) -> tuple[str, str]:
+    """(code, message) d'une réponse d'erreur d'AssemblyAI : du JSON {"code", "message"…}, sinon son texte."""
+    try:
+        corps = reponse.json()
+        return str(corps.get("code") or "")[:60], str(corps.get("message") or corps.get("error") or "")[:300]
+    except Exception:
+        return "", reponse.text[:300]
+
+
+def _noter_refus(refus: RefusVoix) -> None:
+    """Un refus se répète à chaque phrase tant que le réglage n'est pas corrigé : on le dit une fois
+    en clair (une erreur, avec le modèle et la voix demandés), puis on se tait jusqu'à ce qu'il change
+    ou qu'une synthèse réussisse. Le monitoring garde le dernier."""
+    global _refus_annonce
+    modele = config.JOI_MODELE_TTS or "défaut d'AssemblyAI"
+    quoi = f"{refus.statut} {refus.code}".strip()
+    monitoring.voix["dernier_refus"] = (
+        f"{datetime.now():%Y-%m-%d %H:%M} · {quoi} · modèle {modele} · voix {config.JOI_VOIX_ASSEMBLYAI}")
+    cle = (refus.statut, refus.code, config.JOI_MODELE_TTS, config.JOI_VOIX_ASSEMBLYAI)
+    if cle == _refus_annonce:
+        log.debug("Voix AssemblyAI toujours refusée (%s), repli sur edge-tts.", quoi)
+        return
+    _refus_annonce = cle
+    # Un 4xx peut aussi venir d'une seule phrase (texte refusé) : on ne dit pas que le réglage est faux.
+    log.error("AssemblyAI refuse de parler (%s) avec la voix « %s » et le modèle « %s » : %s. Joi parle "
+              "avec edge-tts en attendant. Si ça se répète, vérifie JOI_MODELE_TTS et JOI_VOIX_ASSEMBLYAI.",
+              quoi, config.JOI_VOIX_ASSEMBLYAI, modele, refus.message.rstrip(". ") or "sans explication")
 
 
 async def synthetiser(texte: str, infos: dict | None = None) -> bytes:
@@ -111,17 +156,22 @@ async def synthetiser(texte: str, infos: dict | None = None) -> bytes:
 
 
 async def _synthetiser(texte: str, fichier, debut: float) -> bytes:
+    global _refus_annonce
     if config.JOI_TTS == "assemblyai":
         try:
             audio, modele = await _assemblyai(texte, config.JOI_MODELE_TTS)
         except Exception as e:
             # Mieux vaut une autre voix que le silence : on se rabat sur edge-tts, sans mettre en cache.
-            log.warning("Voix AssemblyAI indisponible, repli sur edge-tts : %s", e)
+            if isinstance(e, RefusVoix):
+                _noter_refus(e)
+            else:
+                log.warning("Voix AssemblyAI indisponible, repli sur edge-tts : %s", e)
             monitoring.voix["replis"] += 1
             monitoring.voix["modele"] = None  # ce n'est plus un modèle d'AssemblyAI qui parle
             audio = await _edge(texte)
             _mesurer(debut, "edge (repli)")
             return audio
+        _refus_annonce = None  # elle reparle : un prochain refus sera redit
         monitoring.voix["modele"] = modele or None
         _mesurer(debut, f"assemblyai ({modele})" if modele else "assemblyai")
     else:

@@ -66,6 +66,9 @@ consomme une requête Copilot ; `--lister`, `--phrases N`). Il ne change pas `JO
 (voix `JOI_VOIX_ASSEMBLYAI`, langue `JOI_LANGUE_ASSEMBLYAI`). Avec AssemblyAI, `JOI_MODELE_TTS` nomme le
 modèle (`assemblyai-tts-1`, `assemblyai-tts-1-1`) ; vide, AssemblyAI prend son modèle par défaut, qui
 peut changer. Le monitoring (« Dernier moteur ») montre le modèle qui a dit la dernière phrase synthétisée.
+Si AssemblyAI est en panne, Joi parle avec edge-tts le temps que ça revienne. S'il refuse le réglage
+(modèle inconnu, voix pas prête sur ce modèle, clé refusée), elle fait de même, le dit une fois en clair
+au journal technique, et le monitoring garde ce « Dernier refus » avec sa date.
 Les phrases courtes sont gardées en cache dans `donnees/voix/`, séparément pour chaque modèle nommé.
 
 On peut interrompre Joi en lui parlant par-dessus : elle se tait et écoute.
